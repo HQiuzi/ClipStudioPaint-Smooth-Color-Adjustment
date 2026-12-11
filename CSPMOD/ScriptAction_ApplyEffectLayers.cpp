@@ -3,6 +3,7 @@
 #include "CspData.h"
 #include "LayerObject.h"
 #include "HostUndoTransaction.h"
+#include "AppSettings.h"
 
 #include <SDL3/SDL.h>
 #ifndef NOMINMAX
@@ -17,6 +18,7 @@
 #include <chrono>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <set>
 #include <vector>
 
@@ -26,6 +28,7 @@ using LayerPath = std::vector<int>;
 
 struct ForwardWork
 {
+    bool measure = false;
     unsigned long long commands = 0;
     double milliseconds = 0;
 };
@@ -33,6 +36,11 @@ thread_local ForwardWork forwardWork;
 
 void RunStructuralCommand(void (*command)())
 {
+    if (!forwardWork.measure)
+    {
+        command();
+        return;
+    }
     const auto start = std::chrono::steady_clock::now();
     command();
     forwardWork.milliseconds += std::chrono::duration<double, std::milli>(
@@ -1331,17 +1339,19 @@ ScriptAction_ApplyEffectLayers::Result ScriptAction_ApplyEffectLayers::Run()
     const bool targetGroupWasOpen = targetIsGroup &&
         clippingTarget.IsGroupOpen();
     bool originalsChanged = false;
-    // Group the whole action into one history entry when the host supports it.
-    // An inactive transaction means the host build is unknown, and the action
-    // simply keeps recording separate entries as before.
-    HostUndoTransaction undoTransaction(L"\u5408\u5E76\u540E\u671F\u5C42");
-    if (!undoTransaction.IsActive())
+    std::optional<HostUndoTransaction> undoTransaction;
+    if (AppSettings::GetApplyEffectLayersGroupUndo())
     {
-        SDL_Log("Apply Effects Layer: grouped undo unavailable, "
-            "history will keep separate entries");
+        undoTransaction.emplace(L"\u5408\u5E76\u540E\u671F\u5C42");
+        if (!undoTransaction->IsActive())
+        {
+            SDL_Log("Apply Effects Layer: grouped undo unavailable, using native history");
+            undoTransaction.reset();
+        }
     }
+    forwardWork.measure = undoTransaction.has_value();
     if (!progress.Start(reinterpret_cast<HWND>(CspData::GetNativeWindowHandle()),
-                        undoTransaction.IsActive(), [](const wchar_t* id) -> std::wstring {
+                        undoTransaction.has_value(), [](const wchar_t* id) -> std::wstring {
                             return ui::GlobalManager::Instance().Lang().GetStringViaID(id);
                         }))
         return Result::ProgressUnavailable;
@@ -1352,7 +1362,7 @@ ScriptAction_ApplyEffectLayers::Result ScriptAction_ApplyEffectLayers::Run()
         // Undoing the group also reverts the layer state written through it,
         // so the manual restore is only needed when grouping was unavailable
         // or the rollback could not complete.
-        const bool rolledBack = undoTransaction.IsActive() && undoTransaction.Rollback();
+        const bool rolledBack = undoTransaction && undoTransaction->IsActive() && undoTransaction->Rollback();
         if (originalsChanged && !rolledBack)
             RestoreLayerStates(originalStates);
         // Rollback can destroy the work group and its captured layer objects.
@@ -1507,11 +1517,14 @@ ScriptAction_ApplyEffectLayers::Result ScriptAction_ApplyEffectLayers::Run()
 
     if (progress.CancelRequested())
         return failOperation("cancel before commit", true);
-    progress.Finalizing(forwardWork.commands, forwardWork.milliseconds);
-    if (!undoTransaction.Commit([&progress](HistoryPhase phase, std::size_t done, std::size_t total) {
-            progress.HistoryUpdate(phase, done, total);
-        }))
-        return failOperation("history grouping");
+    if (undoTransaction)
+    {
+        progress.Finalizing(forwardWork.commands, forwardWork.milliseconds);
+        if (!undoTransaction->Commit([&progress](HistoryPhase phase, std::size_t done, std::size_t total) {
+                progress.HistoryUpdate(phase, done, total);
+            }))
+            return failOperation("history grouping");
+    }
 
     // Commit rebuilds the host commands and may replace the result object, so
     // identify it by the new sibling rather than its pre-commit tree path.
@@ -1533,7 +1546,7 @@ ScriptAction_ApplyEffectLayers::Result ScriptAction_ApplyEffectLayers::Run()
         {
             SDL_Log("Apply Effects Layer: could not hide and lock recovery copies");
         }
-        else
+        else if (undoTransaction)
         {
             std::vector<HostUndoTransaction::LayerPresentationState> presentationStates;
             presentationStates.reserve(originalStates.size());

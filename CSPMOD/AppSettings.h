@@ -22,6 +22,7 @@ typedef std::string _CatString;
     F(FunctionEnable,TimeLapseExport,bool,true) \
     F(FunctionEnable,Script_ApplyEffects,bool,true) \
     F(FunctionEnable,Script_ApplyEffectLayers,bool,true) \
+    F(ApplyEffectLayers,GroupUndo,bool,false) \
     F(FunctionEnable,HideNavigatorViewIndicator,bool,false) \
     F(ReplaceColor,Tolerance,int64_t,50) \
     F(ReplaceColor,WindowRect,SDL_Rect,_defalutReplaceWindowRect)\

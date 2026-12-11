@@ -8,6 +8,7 @@
 #include"TimeLapseExport.h"
 #include"ScriptAction_ApplyEffects.h"
 #include"ScriptAction_ApplyEffectLayers.h"
+#include "HostUndoTransaction.h"
 #include"AppSettings.h"
 void CheckFunction_Dlg::ShowModalDlg()
 {
@@ -79,6 +80,18 @@ void CheckFunction_Dlg::OnInitWindow()
     checkBox_timelapseexport = static_cast<ui::CheckBox*>(FindControl(L"checkBox_timelapseexport"));
     checkBox_applyeffects = static_cast<ui::CheckBox*>(FindControl(L"checkBox_applyeffects"));
     checkBox_applyeffectlayers = static_cast<ui::CheckBox*>(FindControl(L"checkBox_applyeffectlayers"));
+    checkBox_groupUndo = static_cast<ui::CheckBox*>(FindControl(L"checkBox_groupUndo"));
+    const bool supportsGroupUndo = ScriptAction_ApplyEffectLayers::Available() && HostUndoTransaction::Available();
+    if (auto icon = FindControl(L"supportedIcon_groupUndo"))
+        icon->SetVisible(supportsGroupUndo);
+    if (checkBox_groupUndo)
+    {
+        checkBox_groupUndo->SetVisible(supportsGroupUndo);
+        checkBox_groupUndo->SetEnabled(AppSettings::GetFunctionEnableScript_ApplyEffectLayers());
+        checkBox_groupUndo->SetSelected(AppSettings::GetApplyEffectLayersGroupUndo());
+        checkBox_groupUndo->AttachSelect(UiBind(&CheckFunction_Dlg::OnCheckBoxClick, this, std::placeholders::_1));
+        checkBox_groupUndo->AttachUnSelect(UiBind(&CheckFunction_Dlg::OnCheckBoxClick, this, std::placeholders::_1));
+    }
 
     checkBox_hideNavigatorViewIndicator= static_cast<ui::CheckBox*>(FindControl(L"checkBox_hideNavigatorViewIndicator"));
     //设置主题
@@ -91,6 +104,8 @@ void CheckFunction_Dlg::OnInitWindow()
         checkBox_timelapseexport->SetClass(L"CF_Checkbox_light");
         checkBox_applyeffects->SetClass(L"CF_Checkbox_light");
         checkBox_applyeffectlayers->SetClass(L"CF_Checkbox_light");
+        if (checkBox_groupUndo)
+            checkBox_groupUndo->SetClass(L"CF_Checkbox_light");
         checkBox_hideNavigatorViewIndicator->SetClass(L"CF_Checkbox_light");
     }
     //设置可见性
@@ -179,6 +194,13 @@ bool CheckFunction_Dlg::OnCheckBoxClick(const ui::EventArgs& args)
     if (args.GetSender() == checkBox_applyeffectlayers)
     {
         AppSettings::SetFunctionEnableScript_ApplyEffectLayers(checkBox_applyeffectlayers->IsSelected());
+        if (checkBox_groupUndo)
+            checkBox_groupUndo->SetEnabled(checkBox_applyeffectlayers->IsSelected());
+        return true;
+    }
+    if (args.GetSender() == checkBox_groupUndo)
+    {
+        AppSettings::SetApplyEffectLayersGroupUndo(checkBox_groupUndo->IsSelected());
         return true;
     }
     if (args.GetSender() == checkBox_hideNavigatorViewIndicator)

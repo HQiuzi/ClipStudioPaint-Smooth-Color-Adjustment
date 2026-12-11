@@ -47,6 +47,7 @@ private:
     ui::CheckBox* checkBox_timelapseexport;
     ui::CheckBox* checkBox_applyeffects;
     ui::CheckBox* checkBox_applyeffectlayers;
+    ui::CheckBox* checkBox_groupUndo = nullptr;
     ui::CheckBox* checkBox_hideNavigatorViewIndicator;
 
 };
