@@ -1,7 +1,9 @@
 #pragma once
 
 #include "LayerObject.h"
+#include "HistoryProgress.h"
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -48,7 +50,8 @@ public:
         LayerObject resultParent);
 
     // Fold everything recorded since construction into one named entry.
-    bool Commit();
+    using ReportProgress = std::function<void(HistoryPhase, std::size_t, std::size_t)>;
+    bool Commit(const ReportProgress& report);
 
     // Discard everything recorded since construction, restoring the document.
     bool Rollback();

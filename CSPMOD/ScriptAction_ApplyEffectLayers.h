@@ -9,6 +9,8 @@ public:
         Unavailable,
         InvalidSelection,
         NoTargetLayers,
+        ProgressUnavailable,
+        Cancelled,
         OperationFailed
     };
 

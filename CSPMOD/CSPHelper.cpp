@@ -17,7 +17,8 @@ namespace
 {
 void ShowApplyEffectLayersResult(ScriptAction_ApplyEffectLayers::Result result)
 {
-    if (result == ScriptAction_ApplyEffectLayers::Result::Success)
+    if (result == ScriptAction_ApplyEffectLayers::Result::Success ||
+        result == ScriptAction_ApplyEffectLayers::Result::Cancelled)
         return;
 
     const wchar_t* messageId = L"STRID_APPLYEFFECTLAYERS_FAILED";
@@ -31,6 +32,9 @@ void ShowApplyEffectLayersResult(ScriptAction_ApplyEffectLayers::Result result)
         break;
     case ScriptAction_ApplyEffectLayers::Result::NoTargetLayers:
         messageId = L"STRID_APPLYEFFECTLAYERS_NOTARGET";
+        break;
+    case ScriptAction_ApplyEffectLayers::Result::ProgressUnavailable:
+        messageId = L"STRID_EFFECT_NO_PROGRESS";
         break;
     case ScriptAction_ApplyEffectLayers::Result::OperationFailed:
     case ScriptAction_ApplyEffectLayers::Result::Success:

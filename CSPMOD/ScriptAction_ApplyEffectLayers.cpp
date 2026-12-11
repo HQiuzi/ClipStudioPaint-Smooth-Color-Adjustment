@@ -9,8 +9,12 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
+#include "EffectLayerProgress.h"
+#include "duilib/duilib.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <set>
@@ -19,6 +23,22 @@
 namespace
 {
 using LayerPath = std::vector<int>;
+
+struct ForwardWork
+{
+    unsigned long long commands = 0;
+    double milliseconds = 0;
+};
+thread_local ForwardWork forwardWork;
+
+void RunStructuralCommand(void (*command)())
+{
+    const auto start = std::chrono::steady_clock::now();
+    command();
+    forwardWork.milliseconds += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
+    ++forwardWork.commands;
+}
 
 struct SourceLayer
 {
@@ -489,7 +509,7 @@ bool DuplicateLayer(LayerObject original, LayerObject& copy)
 
     const uintptr_t parentPtr = parent.ptr;
     original.SetSelect();
-    LayerObject::Duplicate();
+    RunStructuralCommand(LayerObject::Duplicate);
 
     if (!FindLayer(parentPtr, parent) || parent.GetChildLayerCount() != oldCount + 1)
         return false;
@@ -541,15 +561,15 @@ bool MoveLayerImmediatelyAbove(uintptr_t movingPtr, uintptr_t targetPtr)
         if (sameParent)
         {
             if (movingPath.back() < targetPath.back())
-                LayerObject::MoveDown();
+                RunStructuralCommand(LayerObject::MoveDown);
             else
-                LayerObject::MoveUp();
+                RunStructuralCommand(LayerObject::MoveUp);
         }
         else if (PathComesBefore(movingPath, targetPath))
         {
             // With the target ancestors open, MoveDown follows the visible
             // layer tree and can carry a root-level copy into nested groups.
-            LayerObject::MoveDown();
+            RunStructuralCommand(LayerObject::MoveDown);
         }
         else
         {
@@ -588,9 +608,9 @@ bool RefreshClippingLayer(uintptr_t layerPtr, uintptr_t targetPtr)
     const bool moveUpFirst = index > 0;
     layer.SetSelect();
     if (moveUpFirst)
-        LayerObject::MoveUp();
+        RunStructuralCommand(LayerObject::MoveUp);
     else
-        LayerObject::MoveDown();
+        RunStructuralCommand(LayerObject::MoveDown);
 
     LayerPath expectedMovedPath = oldPath;
     expectedMovedPath.back() += moveUpFirst ? -1 : 1;
@@ -601,9 +621,9 @@ bool RefreshClippingLayer(uintptr_t layerPtr, uintptr_t targetPtr)
         return false;
     layer.SetSelect();
     if (moveUpFirst)
-        LayerObject::MoveDown();
+        RunStructuralCommand(LayerObject::MoveDown);
     else
-        LayerObject::MoveUp();
+        RunStructuralCommand(LayerObject::MoveUp);
 
     LayerPath restoredPath;
     return FindLayerPath(layerPtr, restoredPath) &&
@@ -631,9 +651,9 @@ bool RefreshLayerState(uintptr_t layerPtr)
     const bool moveUpFirst = index > 0;
     layer.SetSelect();
     if (moveUpFirst)
-        LayerObject::MoveUp();
+        RunStructuralCommand(LayerObject::MoveUp);
     else
-        LayerObject::MoveDown();
+        RunStructuralCommand(LayerObject::MoveDown);
 
     LayerPath expectedMovedPath = originalPath;
     expectedMovedPath.back() += moveUpFirst ? -1 : 1;
@@ -644,9 +664,9 @@ bool RefreshLayerState(uintptr_t layerPtr)
         return false;
     layer.SetSelect();
     if (moveUpFirst)
-        LayerObject::MoveDown();
+        RunStructuralCommand(LayerObject::MoveDown);
     else
-        LayerObject::MoveUp();
+        RunStructuralCommand(LayerObject::MoveUp);
 
     LayerPath restoredPath;
     return FindLayerPath(layerPtr, restoredPath) &&
@@ -676,7 +696,7 @@ bool RefreshViaStablePair(uintptr_t upperPtr, uintptr_t lowerPtr)
     lower.SetGroupOpen(false);
 
     upper.SetSelect();
-    LayerObject::MoveDown();
+    RunStructuralCommand(LayerObject::MoveDown);
 
     LayerPath movedUpperPath;
     LayerPath movedLowerPath;
@@ -687,7 +707,7 @@ bool RefreshViaStablePair(uintptr_t upperPtr, uintptr_t lowerPtr)
     if (swapped && FindLayer(upperPtr, upper))
     {
         upper.SetSelect();
-        LayerObject::MoveUp();
+        RunStructuralCommand(LayerObject::MoveUp);
     }
 
     LayerPath restoredUpperPath;
@@ -968,7 +988,7 @@ bool MergeWorkStack(uintptr_t parentPtr, uintptr_t targetCopyPtr,
         sourceCopy.AddSelect();
     }
 
-    LayerObject::MergeSelect();
+    RunStructuralCommand(LayerObject::MergeSelect);
 
     if (!FindLayer(parentPtr, parent) ||
         parent.GetChildLayerCount() != beforeCount - workCount + 1)
@@ -1039,7 +1059,7 @@ bool MergeLayerDown(uintptr_t parentPtr, uintptr_t upperPtr,
     if (!FindLayer(upperPtr, upper))
         return false;
     upper.SetSelect();
-    LayerObject::MergeDown();
+    RunStructuralCommand(LayerObject::MergeDown);
 
     if (!FindLayer(parentPtr, parent) ||
         parent.GetChildLayerCount() != beforeCount - 1)
@@ -1198,6 +1218,16 @@ bool ScriptAction_ApplyEffectLayers::Available()
 
 ScriptAction_ApplyEffectLayers::Result ScriptAction_ApplyEffectLayers::Run()
 {
+    // A native command can enter a nested message loop.
+    static std::atomic_flag running = ATOMIC_FLAG_INIT;
+    if (running.test_and_set())
+        return Result::Cancelled;
+    struct RunGuard
+    {
+        std::atomic_flag& flag;
+        ~RunGuard() { flag.clear(); }
+    } guard{running};
+
     if (!Available())
         return Result::Unavailable;
 
@@ -1242,6 +1272,7 @@ ScriptAction_ApplyEffectLayers::Result ScriptAction_ApplyEffectLayers::Run()
     }
 
     LayerObject clippingTarget;
+    forwardWork = {};
     if (!FindLayer(clippingTargetPtr, clippingTarget))
         return Result::NoTargetLayers;
     const bool targetIsGroup = clippingTarget.IsGroup();
@@ -1294,6 +1325,7 @@ ScriptAction_ApplyEffectLayers::Result ScriptAction_ApplyEffectLayers::Run()
     }
     originalStates.push_back(CaptureLayerState(clippingTarget));
 
+    EffectLayerProgress progress;
     const std::vector<GroupState> groupStates = CollectGroupStates();
     std::vector<GroupState> workGroupStates;
     const bool targetGroupWasOpen = targetIsGroup &&
@@ -1308,22 +1340,50 @@ ScriptAction_ApplyEffectLayers::Result ScriptAction_ApplyEffectLayers::Run()
         SDL_Log("Apply Effects Layer: grouped undo unavailable, "
             "history will keep separate entries");
     }
-    auto failOperation = [&](const char* stage)
+    if (!progress.Start(reinterpret_cast<HWND>(CspData::GetNativeWindowHandle()),
+                        undoTransaction.IsActive(), [](const wchar_t* id) -> std::wstring {
+                            return ui::GlobalManager::Instance().Lang().GetStringViaID(id);
+                        }))
+        return Result::ProgressUnavailable;
+
+    auto failOperation = [&](const char* stage, bool cancelled = false)
     {
+        progress.Phase(L"STRID_EFFECT_RESTORING");
         // Undoing the group also reverts the layer state written through it,
         // so the manual restore is only needed when grouping was unavailable
         // or the rollback could not complete.
         const bool rolledBack = undoTransaction.IsActive() && undoTransaction.Rollback();
         if (originalsChanged && !rolledBack)
             RestoreLayerStates(originalStates);
-        RestoreGroupStates(workGroupStates);
+        // Rollback can destroy the work group and its captured layer objects.
+        // Only touch a saved group after resolving it in the current document.
+        for (const GroupState& saved : workGroupStates)
+        {
+            LayerObject live;
+            if (FindLayer(saved.layer.ptr, live) && live.IsGroup())
+            {
+                live.SetLocked(false);
+                live.SetGroupOpen(saved.open);
+                live.SetLocked(saved.locked);
+            }
+        }
         QuarantineNewChildren(parentPtr, originalChildren);
         RestoreGroupStates(groupStates);
         RestoreSourceSelection(sources);
         SDL_Log("Apply Effects Layer failed during %s", stage);
+        if (cancelled && rolledBack)
+        {
+            LayerObject liveParent;
+            std::set<uintptr_t> children;
+            if (FindLayer(parentPtr, liveParent) && GetDirectChildPointers(liveParent, children) &&
+                children == originalChildren)
+                return Result::Cancelled;
+        }
         return Result::OperationFailed;
     };
 
+    if (progress.CancelRequested())
+        return Result::Cancelled;
     if (!FindLayer(clippingTargetPtr, clippingTarget))
         return failOperation("target lookup");
     LayerObject targetCopy;
@@ -1349,16 +1409,21 @@ ScriptAction_ApplyEffectLayers::Result ScriptAction_ApplyEffectLayers::Run()
         if (leafPtrs.empty())
             return failOperation("work group leaf collection");
 
+        progress.BeginSteps(L"STRID_EFFECT_MERGING", sources.size() * leafPtrs.size());
         for (const SourceLayer& sourceInfo : sources)
         {
             for (uintptr_t& leafPtr : leafPtrs)
             {
+                if (progress.CancelRequested())
+                    return failOperation("cancel before leaf merge", true);
                 if (!ApplySourceToLeaf(sourceInfo.ptr, leafPtr,
                                        targetCopyPtr, clippingTargetPtr))
                     return failOperation("group leaf merge");
+                progress.StepCompleted();
             }
         }
 
+        progress.Phase(L"STRID_EFFECT_VERIFYING");
         if (!ValidateTreeShape(targetCopyPtr, workGroupShape))
             return failOperation("group topology validation");
 
@@ -1372,8 +1437,11 @@ ScriptAction_ApplyEffectLayers::Result ScriptAction_ApplyEffectLayers::Run()
         uintptr_t lowerWorkPtr = targetCopyPtr;
         std::vector<uintptr_t> sourceCopyPtrs;
         sourceCopyPtrs.reserve(sources.size());
+        progress.BeginSteps(L"STRID_EFFECT_COPYING", sources.size());
         for (const SourceLayer& sourceInfo : sources)
         {
+            if (progress.CancelRequested())
+                return failOperation("cancel before source copy", true);
             LayerObject source;
             LayerObject sourceCopy;
             if (!FindLayer(sourceInfo.ptr, source) ||
@@ -1383,13 +1451,18 @@ ScriptAction_ApplyEffectLayers::Result ScriptAction_ApplyEffectLayers::Run()
 
             sourceCopyPtrs.push_back(sourceCopy.ptr);
             lowerWorkPtr = sourceCopy.ptr;
+            progress.StepCompleted();
         }
 
         if (!ValidateWorkStack(targetCopyPtr, sourceCopyPtrs))
             return failOperation("work stack validation");
 
+        progress.Phase(L"STRID_EFFECT_NATIVE_MERGE");
+        if (progress.CancelRequested())
+            return failOperation("cancel before native merge", true);
         if (!MergeWorkStack(parentPtr, targetCopyPtr, sourceCopyPtrs, resultPtr))
             return failOperation("native merge");
+        progress.Phase(L"STRID_EFFECT_VERIFYING");
     }
 
     LayerObject parentAfterMerge;
@@ -1432,7 +1505,12 @@ ScriptAction_ApplyEffectLayers::Result ScriptAction_ApplyEffectLayers::Run()
         return failOperation("final result lookup");
     result.SetSelect();
 
-    if (!undoTransaction.Commit())
+    if (progress.CancelRequested())
+        return failOperation("cancel before commit", true);
+    progress.Finalizing(forwardWork.commands, forwardWork.milliseconds);
+    if (!undoTransaction.Commit([&progress](HistoryPhase phase, std::size_t done, std::size_t total) {
+            progress.HistoryUpdate(phase, done, total);
+        }))
         return failOperation("history grouping");
 
     // Commit rebuilds the host commands and may replace the result object, so
@@ -1475,6 +1553,7 @@ ScriptAction_ApplyEffectLayers::Result ScriptAction_ApplyEffectLayers::Run()
         SDL_Log("Apply Effects Layer: committed result could not be re-resolved");
     }
     RefreshHostWindow();
+    progress.Complete();
 
     SDL_Log("Apply Effects Layer completed: %llu sources, target mode=%s",
         static_cast<unsigned long long>(sources.size()),

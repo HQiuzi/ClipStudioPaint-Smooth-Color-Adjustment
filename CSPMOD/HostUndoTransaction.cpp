@@ -582,7 +582,7 @@ bool HostUndoTransaction::Rollback()
     return complete;
 }
 
-bool HostUndoTransaction::Commit()
+bool HostUndoTransaction::Commit(const ReportProgress& report)
 {
     if (!active_)
         return true;
@@ -590,21 +590,25 @@ bool HostUndoTransaction::Commit()
     auto fail = [&]()
     {
         Diag("Commit failed; restoring the document");
-        return Rollback();
+        Rollback();
+        return false;
     };
 
     // Put the document back to its pre-action state first: the composite
     // command replays every recorded step, so it has to start from the state
     // those steps originally began in.
     std::size_t undoCount = 0;
+    report(HistoryPhase::Rewind, 0, 0);
     while (g_api.canUndoModel(undoModel_))
     {
         if (++undoCount > 100000)
             return fail();
         g_api.undo(undoModel_);
+        report(HistoryPhase::Rewind, undoCount, 0);
     }
     if (undoCount == 0)
         return fail();
+    report(HistoryPhase::Collect, 0, undoCount);
 
     HostSharedPtr multi;
     g_api.makeMulti(&multi, false);
@@ -647,6 +651,7 @@ bool HostUndoTransaction::Commit()
         g_api.multiAdd(multi.object, &argument);
         argument = {};
         Release(command);
+        report(HistoryPhase::Collect, commandCount, undoCount);
     }
 
     if (commandCount == 0)
@@ -675,6 +680,7 @@ bool HostUndoTransaction::Commit()
 
     // Run the composite: it re-applies every step as a single history entry.
     HostSharedPtr argument = CopyOf(multi);
+    report(HistoryPhase::Replay, 0, commandCount);
     g_api.doCommand(undoModel_, &argument);
     argument = {};
     Release(multi);
@@ -683,8 +689,11 @@ bool HostUndoTransaction::Commit()
     // the document at the state from immediately before that entry.  The same
     // native Undo/Redo pair the History palette uses synchronizes the document
     // with the selected history entry without changing the visible history.
+    report(HistoryPhase::SyncUndo, 0, commandCount);
     g_api.undo(undoModel_);
+    report(HistoryPhase::SyncRedo, 0, commandCount);
     g_api.redo(undoModel_);
+    report(HistoryPhase::Finished, commandCount, commandCount);
 
     Diag("Commit succeeded: %zu commands grouped", commandCount);
     return true;

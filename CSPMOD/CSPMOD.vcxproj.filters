@@ -114,6 +114,12 @@
     <ClInclude Include="ScriptAction_ApplyEffectLayers.h">
       <Filter>FunctionExpansion</Filter>
     </ClInclude>
+    <ClInclude Include="EffectLayerProgress.h">
+      <Filter>FunctionExpansion</Filter>
+    </ClInclude>
+    <ClInclude Include="HistoryProgress.h">
+      <Filter>FunctionExpansion</Filter>
+    </ClInclude>
     <ClInclude Include="DUI\Dialog\CheckFunction_Dlg.h">
       <Filter>Dui\Dialog</Filter>
     </ClInclude>
@@ -261,6 +267,9 @@
       <Filter>FunctionExpansion</Filter>
     </ClCompile>
     <ClCompile Include="ScriptAction_ApplyEffectLayers.cpp">
+      <Filter>FunctionExpansion</Filter>
+    </ClCompile>
+    <ClCompile Include="EffectLayerProgress.cpp">
       <Filter>FunctionExpansion</Filter>
     </ClCompile>
     <ClCompile Include="FilterPluginHost\ReplaceColor\ReplaceColorPlugin.cpp">
