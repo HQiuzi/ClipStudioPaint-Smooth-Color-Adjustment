@@ -1,6 +1,8 @@
 # CSP 流畅调色：Windows x64 安装包
 
-当前安装包为 [CSP流畅调色-6b8e25a-win-x64.zip](CSP流畅调色-6b8e25a-win-x64.zip)，对应源码提交 [6b8e25a](https://github.com/HQiuzi/ClipStudioPaint-Smooth-Color-Adjustment/commit/6b8e25af9269783ab724b0ffb7e454214cd0b2a6)。
+当前安装包为 [CSP流畅调色-69ce2a6-win-x64.zip](CSP流畅调色-69ce2a6-win-x64.zip)，对应源码提交 [69ce2a6](https://github.com/HQiuzi/ClipStudioPaint-Smooth-Color-Adjustment/commit/69ce2a66d109e43afc609cdfb5b64862975c142f)。
+
+修订 r4 在「检查功能」面板新增「整理应用后期层的撤销记录」，默认关闭，升级后也默认关闭。关闭时跳过整理阶段，保留优动漫的逐步撤销和图层合并进度。需要用一次 Ctrl+Z 撤销整次合并时，先勾选此项再执行。支持整组回退时，进度窗口也会提供取消按钮。
 
 修订 r3 为“应用后期层”新增逐层合并进度和剩余时间估算。整理撤销记录时，进度窗口会显示当前步骤、预计剩余秒数和预计完成时刻。
 
