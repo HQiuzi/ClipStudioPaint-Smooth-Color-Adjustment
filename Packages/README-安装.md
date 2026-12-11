@@ -1,6 +1,8 @@
 # CSP 流畅调色：Windows x64 安装包
 
-构建来源：`origin/master` 的 `b88edd74d5067eef5cf4636d39e69bd9bafb95f6`，包含“应用后期层”稳定时序恢复与图层组收起状态的安全性能优化。
+当前安装包为 [CSP流畅调色-6b8e25a-win-x64.zip](CSP流畅调色-6b8e25a-win-x64.zip)，对应源码提交 [6b8e25a](https://github.com/HQiuzi/ClipStudioPaint-Smooth-Color-Adjustment/commit/6b8e25af9269783ab724b0ffb7e454214cd0b2a6)。
+
+修订 r3 为“应用后期层”新增逐层合并进度和剩余时间估算。整理撤销记录时，进度窗口会显示当前步骤、预计剩余秒数和预计完成时刻。
 
 修订 r1：已修复安装包中嵌入式界面资源的目录层级；优动漫 PAINT 3.0.7 已验证“帮助 → 遇到问题”可以正常打开插件菜单。
 
