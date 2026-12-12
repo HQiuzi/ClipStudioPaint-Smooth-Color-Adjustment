@@ -10,6 +10,12 @@
 
 修订 r2：恢复优动漫对“应用后期层”所需的逐层合并调用顺序，避免“操作未能完整执行”；对于已经收起的图层组不再重复写入收起状态，减少无意义的宿主刷新。
 
+## 独立清理工具（Windows x64）
+
+下载 [ClipCleanup.exe](./ClipCleanup.exe)，在 GitHub 文件页点击「Download raw file」。双击运行，先选择已保存的 `.clip` 作品，再为清理副本指定新的文件名。工具可单独使用，无需安装插件或 Python。
+
+工具回收作品数据库中的空闲空间，并校验图层和缩时摄影数据。原稿保留，没有可回收空间时不会生成副本。
+
 ## 安装（CLIP STUDIO PAINT / 优动漫 PAINT）
 
 1. 完全退出绘图软件；可在任务管理器确认没有 `CLIPStudioPaint.exe`、`UDMPaintPRO.exe` 或 `UDMPaintEX.exe` 残留进程。
