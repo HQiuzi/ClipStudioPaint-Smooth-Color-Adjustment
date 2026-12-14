@@ -7,13 +7,15 @@
 
 EffectLayerProgress::~EffectLayerProgress()
 {
+    // A modeless shell progress window activates its owner when it closes.
+    // The owner must already be enabled or Windows can activate another app.
+    if (restoreOwner_ && IsWindow(owner_))
+        EnableWindow(owner_, TRUE);
     if (dialog_)
     {
         dialog_->StopProgressDialog();
         dialog_->Release();
     }
-    if (restoreOwner_ && IsWindow(owner_))
-        EnableWindow(owner_, TRUE);
     if (SUCCEEDED(comInit_))
         CoUninitialize();
 }

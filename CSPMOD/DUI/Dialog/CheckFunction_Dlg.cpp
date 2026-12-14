@@ -81,6 +81,18 @@ void CheckFunction_Dlg::OnInitWindow()
     checkBox_applyeffects = static_cast<ui::CheckBox*>(FindControl(L"checkBox_applyeffects"));
     checkBox_applyeffectlayers = static_cast<ui::CheckBox*>(FindControl(L"checkBox_applyeffectlayers"));
     checkBox_groupUndo = static_cast<ui::CheckBox*>(FindControl(L"checkBox_groupUndo"));
+    checkBox_keepOriginals = static_cast<ui::CheckBox*>(FindControl(L"checkBox_keepOriginals"));
+    const bool supportsLayers = ScriptAction_ApplyEffectLayers::Available();
+    if (auto icon = FindControl(L"supportedIcon_keepOriginals"))
+        icon->SetVisible(supportsLayers);
+    if (checkBox_keepOriginals)
+    {
+        checkBox_keepOriginals->SetVisible(supportsLayers);
+        checkBox_keepOriginals->SetEnabled(AppSettings::GetFunctionEnableScript_ApplyEffectLayers());
+        checkBox_keepOriginals->SetSelected(AppSettings::GetApplyEffectLayersKeepOriginals());
+        checkBox_keepOriginals->AttachSelect(UiBind(&CheckFunction_Dlg::OnCheckBoxClick, this, std::placeholders::_1));
+        checkBox_keepOriginals->AttachUnSelect(UiBind(&CheckFunction_Dlg::OnCheckBoxClick, this, std::placeholders::_1));
+    }
     const bool supportsGroupUndo = ScriptAction_ApplyEffectLayers::Available() && HostUndoTransaction::Available();
     if (auto icon = FindControl(L"supportedIcon_groupUndo"))
         icon->SetVisible(supportsGroupUndo);
@@ -104,6 +116,8 @@ void CheckFunction_Dlg::OnInitWindow()
         checkBox_timelapseexport->SetClass(L"CF_Checkbox_light");
         checkBox_applyeffects->SetClass(L"CF_Checkbox_light");
         checkBox_applyeffectlayers->SetClass(L"CF_Checkbox_light");
+        if (checkBox_keepOriginals)
+            checkBox_keepOriginals->SetClass(L"CF_Checkbox_light");
         if (checkBox_groupUndo)
             checkBox_groupUndo->SetClass(L"CF_Checkbox_light");
         checkBox_hideNavigatorViewIndicator->SetClass(L"CF_Checkbox_light");
@@ -194,8 +208,15 @@ bool CheckFunction_Dlg::OnCheckBoxClick(const ui::EventArgs& args)
     if (args.GetSender() == checkBox_applyeffectlayers)
     {
         AppSettings::SetFunctionEnableScript_ApplyEffectLayers(checkBox_applyeffectlayers->IsSelected());
+        if (checkBox_keepOriginals)
+            checkBox_keepOriginals->SetEnabled(checkBox_applyeffectlayers->IsSelected());
         if (checkBox_groupUndo)
             checkBox_groupUndo->SetEnabled(checkBox_applyeffectlayers->IsSelected());
+        return true;
+    }
+    if (args.GetSender() == checkBox_keepOriginals)
+    {
+        AppSettings::SetApplyEffectLayersKeepOriginals(checkBox_keepOriginals->IsSelected());
         return true;
     }
     if (args.GetSender() == checkBox_groupUndo)

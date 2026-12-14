@@ -10,10 +10,16 @@ public:
         InvalidSelection,
         NoTargetLayers,
         ProgressUnavailable,
+        ScratchFailed,
+        ReturnFailed,
+        PasteUnverified,
+        RenameUnverified,
+        RemoveUnverified,
         Cancelled,
         OperationFailed
     };
 
     static bool Available();
-    static Result Run();
+    static Result Run(bool protectTimelapse = true);
+    static bool HasTransfer();
 };

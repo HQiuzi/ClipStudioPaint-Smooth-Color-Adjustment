@@ -358,6 +358,11 @@ void AppSettings::_OnFunctionEnableScript_ApplyEffectLayersChange(const bool& va
 	Save();
 }
 
+void AppSettings::_OnApplyEffectLayersKeepOriginalsChange(const bool&)
+{
+    Save();
+}
+
 void AppSettings::_OnApplyEffectLayersGroupUndoChange(const bool&)
 {
 	Save();

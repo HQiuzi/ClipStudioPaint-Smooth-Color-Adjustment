@@ -194,6 +194,7 @@
     <ClInclude Include="pch.h" />
     <ClInclude Include="resource.h" />
     <ClInclude Include="ScriptAction_ApplyEffectLayers.h" />
+    <ClInclude Include="ScratchCanvasUI.h" />
     <ClInclude Include="EffectLayerProgress.h" />
     <ClInclude Include="HistoryProgress.h" />
     <ClInclude Include="ScriptAction_ApplyEffects.h" />
@@ -256,6 +257,7 @@
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Release|x64'">Create</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="ScriptAction_ApplyEffectLayers.cpp" />
+    <ClCompile Include="ScratchCanvasUI.cpp" />
     <ClCompile Include="EffectLayerProgress.cpp" />
     <ClCompile Include="ScriptAction_ApplyEffects.cpp" />
     <ClCompile Include="TA_ColorBalance.cpp" />

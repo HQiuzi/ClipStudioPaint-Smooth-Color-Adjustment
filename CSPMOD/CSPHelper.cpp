@@ -12,9 +12,32 @@
 #include"DUI/Dialog/ColWheelWnd.h"
 #include"ScriptAction_ApplyEffects.h"
 #include"ScriptAction_ApplyEffectLayers.h"
+#include <filesystem>
+#include <shellapi.h>
 
 namespace
 {
+uintptr_t queuedCanvas = 0;
+uintptr_t queuedLayer = 0;
+
+void OpenClipCleanup()
+{
+    wchar_t executable[32768];
+    const auto count = ::GetModuleFileNameW(nullptr, executable, _countof(executable));
+    if (count && count < _countof(executable))
+    {
+        const auto cleaner = std::filesystem::path(executable).parent_path() / L"ClipCleanup.exe";
+        const auto result = ::ShellExecuteW(reinterpret_cast<HWND>(CspData::GetNativeWindowHandle()),
+            L"open", cleaner.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(result) > 32)
+            return;
+    }
+    auto& lang = ui::GlobalManager::Instance().Lang();
+    ::MessageBoxW(reinterpret_cast<HWND>(CspData::GetNativeWindowHandle()),
+        lang.GetStringViaID(L"STRID_CLIPCLEANUP_MISSING").c_str(),
+        lang.GetStringViaID(L"STRID_HELPERMENU_CLIPCLEANUP").c_str(), MB_OK | MB_ICONWARNING);
+}
+
 void ShowApplyEffectLayersResult(ScriptAction_ApplyEffectLayers::Result result)
 {
     if (result == ScriptAction_ApplyEffectLayers::Result::Success ||
@@ -22,8 +45,19 @@ void ShowApplyEffectLayersResult(ScriptAction_ApplyEffectLayers::Result result)
         return;
 
     const wchar_t* messageId = L"STRID_APPLYEFFECTLAYERS_FAILED";
+    UINT buttons = MB_OK | MB_ICONWARNING;
     switch (result)
     {
+    case ScriptAction_ApplyEffectLayers::Result::ScratchFailed:
+        messageId = L"STRID_EFFECT_SCRATCH_FAILED"; break;
+    case ScriptAction_ApplyEffectLayers::Result::ReturnFailed:
+        messageId = L"STRID_EFFECT_RETURN_FAILED"; break;
+    case ScriptAction_ApplyEffectLayers::Result::RenameUnverified:
+        messageId = L"STRID_EFFECT_RENAME_FAILED"; break;
+    case ScriptAction_ApplyEffectLayers::Result::RemoveUnverified:
+        messageId = L"STRID_EFFECT_REMOVE_FAILED"; break;
+    case ScriptAction_ApplyEffectLayers::Result::PasteUnverified:
+        messageId = L"STRID_EFFECT_PASTE_UNVERIFIED"; break;
     case ScriptAction_ApplyEffectLayers::Result::Unavailable:
         messageId = L"STRID_APPLYEFFECTLAYERS_UNAVAILABLE";
         break;
@@ -50,8 +84,7 @@ void ShowApplyEffectLayersResult(ScriptAction_ApplyEffectLayers::Result result)
     if (message.empty())
         message = L"The operation could not be completed.";
     ::MessageBoxW(reinterpret_cast<HWND>(CspData::GetNativeWindowHandle()),
-        message.c_str(), title.c_str(),
-        MB_OK | MB_ICONWARNING);
+                      message.c_str(), title.c_str(), buttons);
 }
 }
 
@@ -99,7 +132,9 @@ void CSPHelper::OnClickEntrance()
 
     ui::MenuItem* helperMenu_applyEffects = dynamic_cast<ui::MenuItem*>(menu->FindControl(L"helperMenu_applyEffects"));
     ui::MenuItem* helperMenu_applyEffectLayers = dynamic_cast<ui::MenuItem*>(menu->FindControl(L"helperMenu_applyEffectLayers"));
+    auto* applyInPlace = dynamic_cast<ui::MenuItem*>(menu->FindControl(L"helperMenu_applyInPlace"));
     ui::MenuItem* helperMenu_checkFunctions = dynamic_cast<ui::MenuItem*>(menu->FindControl(L"helperMenu_checkFunctions"));
+    ui::MenuItem* cleanup = dynamic_cast<ui::MenuItem*>(menu->FindControl(L"helperMenu_clipCleanup"));
     ui::MenuItem* helperMenu_about = dynamic_cast<ui::MenuItem*>(menu->FindControl(L"helperMenu_about"));
 
     ui::MenuItem* helperMenu_colorWheel = dynamic_cast<ui::MenuItem*>(menu->FindControl(L"helperMenu_colorWheel"));
@@ -140,10 +175,33 @@ void CSPHelper::OnClickEntrance()
     ui::MenuItem* helperMenuItems[] = {
         helperMenu_applyEffects,
         helperMenu_applyEffectLayers,
+        applyInPlace,
+        cleanup,
         helperMenu_checkFunctions,
         helperMenu_about,
         helperMenu_colorWheel
     };
+    if (applyInPlace)
+    {
+        const auto width = applyInPlace->EstimateSize(sizeMax).cx.GetInt32();
+        if (width > maxW) maxW = width;
+        applyInPlace->SetEnabled(ScriptAction_ApplyEffectLayers::Available() &&
+            AppSettings::GetFunctionEnableScript_ApplyEffectLayers() && !ScriptAction_ApplyEffectLayers::HasTransfer());
+        applyInPlace->AttachClick([](const ui::EventArgs&) {
+            if (AppSettings::GetFunctionEnableScript_ApplyEffectLayers() && !ScriptAction_ApplyEffectLayers::HasTransfer())
+                ShowApplyEffectLayersResult(ScriptAction_ApplyEffectLayers::Run(false));
+            return true;
+        });
+    }
+    if (cleanup)
+    {
+        const auto width = cleanup->EstimateSize(sizeMax).cx.GetInt32();
+        if (width > maxW) maxW = width;
+        cleanup->AttachClick([](const ui::EventArgs&) {
+            OpenClipCleanup();
+            return true;
+        });
+    }
     for (ui::MenuItem* helperMenuItem : helperMenuItems)
     {
         if (helperMenuItem)
@@ -175,8 +233,21 @@ void CSPHelper::OnClickEntrance()
         [](const ui::EventArgs&)->bool {
             if (!AppSettings::GetFunctionEnableScript_ApplyEffectLayers())
                 return true;
-            const auto result = ScriptAction_ApplyEffectLayers::Run();
-            ShowApplyEffectLayersResult(result);
+            if (queuedCanvas || ScriptAction_ApplyEffectLayers::HasTransfer())
+                return true;
+            queuedCanvas = LayerObject::GetCurrentRoot().ptr;
+            queuedLayer = LayerObject::GetCurrentLayer().ptr;
+            auto timer = ::SetTimer(nullptr, 0, 150, [](HWND, UINT, UINT_PTR id, DWORD) {
+                ::KillTimer(nullptr, id);
+                const bool matches = queuedCanvas && LayerObject::GetCurrentRoot().ptr == queuedCanvas &&
+                    LayerObject::GetCurrentLayer().ptr == queuedLayer;
+                queuedCanvas = queuedLayer = 0;
+                if (matches) ShowApplyEffectLayersResult(ScriptAction_ApplyEffectLayers::Run());
+            });
+            if (!timer) {
+                queuedCanvas = queuedLayer = 0;
+                ShowApplyEffectLayersResult(ScriptAction_ApplyEffectLayers::Result::Unavailable);
+            }
             return true;
         });
     if (helperMenu_checkFunctions)helperMenu_checkFunctions->AttachClick(

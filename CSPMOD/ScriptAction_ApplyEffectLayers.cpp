@@ -1,4 +1,6 @@
 #include "ScriptAction_ApplyEffectLayers.h"
+#include "ScratchCanvasUI.h"
+#include <objbase.h>
 
 #include "CspData.h"
 #include "LayerObject.h"
@@ -17,9 +19,11 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <set>
+#include <tuple>
 #include <vector>
 
 namespace
@@ -1219,31 +1223,82 @@ void RefreshHostWindow()
 }
 }
 
-bool ScriptAction_ApplyEffectLayers::Available()
+namespace
 {
-    return LayerObject::ApplyEffectAvailable();
+using Result = ScriptAction_ApplyEffectLayers::Result;
+
+struct MergeSelection
+{
+    std::vector<SourceLayer> sources;
+    LayerObject target;
+    LayerObject parent;
+};
+
+// Keep values only. The user may close or switch documents between menu clicks.
+// Never dereference a layer object captured by an earlier invocation.
+struct TransferLayer
+{
+    int children;
+    bool group, adjustment, clipped, locked, visible, mask, maskVisible;
+    uint16_t opacity;
+    uint32_t blend;
+
+    bool operator==(const TransferLayer& other) const
+    {
+        return std::tie(children, group, adjustment, clipped, locked, visible, mask, maskVisible, opacity, blend)
+            == std::tie(other.children, other.group, other.adjustment, other.clipped, other.locked,
+                        other.visible, other.mask, other.maskVisible, other.opacity, other.blend);
+    }
+};
+
+struct CanvasTransfer
+{
+    uintptr_t root = 0, target = 0, parent = 0;
+    void* document = nullptr;
+    uint32_t width = 0, height = 0;
+    std::vector<SourceLayer> sources;
+    std::vector<TransferLayer> layers;
+    std::vector<std::wstring> names;
+    std::set<uintptr_t> siblings;
+};
+
+std::atomic_flag running = ATOMIC_FLAG_INIT;
+bool busy = false;
+
+bool DescribeLayer(LayerObject layer, std::vector<TransferLayer>& layers)
+{
+    if (!layer.CheckPtr())
+        return false;
+    const bool group = layer.IsGroup();
+    const int count = group ? layer.GetChildLayerCount() : 0;
+    // Native paste can rename the group and its children. Compare their
+    // ordered structure and compositing attributes instead of display names.
+    layers.push_back({count, group, layer.IsAdjustLayer(),
+        layer.HasLayerClippingMask(), layer.IsLocked(), layer.IsVisible(), layer.HasLayerMask(),
+        layer.IsLayerMaskVisible(), layer.GetOpacity(), layer.GetBlendMode()});
+    for (int i = 0; i < count; ++i)
+        if (!DescribeLayer(layer.GetChildAt_TopToBottom(i), layers))
+            return false;
+    return true;
 }
 
-ScriptAction_ApplyEffectLayers::Result ScriptAction_ApplyEffectLayers::Run()
+bool DescribeSelection(const MergeSelection& selection, std::vector<TransferLayer>& layers)
 {
-    // A native command can enter a nested message loop.
-    static std::atomic_flag running = ATOMIC_FLAG_INIT;
-    if (running.test_and_set())
-        return Result::Cancelled;
-    struct RunGuard
+    if (!DescribeLayer(selection.target, layers))
+        return false;
+    for (const auto& source : selection.sources)
     {
-        std::atomic_flag& flag;
-        ~RunGuard() { flag.clear(); }
-    } guard{running};
+        LayerObject live;
+        if (!FindLayer(source.ptr, live) || !DescribeLayer(live, layers))
+            return false;
+    }
+    return true;
+}
 
-    if (!Available())
-        return Result::Unavailable;
-
-    LayerObject root = LayerObject::GetCurrentRoot();
-    if (!root.CheckPtr())
-        return Result::InvalidSelection;
-
-    std::vector<SourceLayer> sources = CollectSelectedLayers();
+Result ReadMergeSelection(MergeSelection& selection)
+{
+    auto& sources = selection.sources;
+    sources = CollectSelectedLayers();
     if (sources.empty())
         return Result::InvalidSelection;
 
@@ -1279,8 +1334,7 @@ ScriptAction_ApplyEffectLayers::Result ScriptAction_ApplyEffectLayers::Run()
         }
     }
 
-    LayerObject clippingTarget;
-    forwardWork = {};
+    auto& clippingTarget = selection.target;
     if (!FindLayer(clippingTargetPtr, clippingTarget))
         return Result::NoTargetLayers;
     const bool targetIsGroup = clippingTarget.IsGroup();
@@ -1305,7 +1359,7 @@ ScriptAction_ApplyEffectLayers::Result ScriptAction_ApplyEffectLayers::Run()
             return Result::NoTargetLayers;
     }
 
-    LayerObject sourceParent;
+    auto& sourceParent = selection.parent;
     int clippingTargetIndex = -1;
     if (!GetParentAndIndex(clippingTargetPath, sourceParent, clippingTargetIndex) ||
         !ValidateVisibleClippingSuffix(sourceParent, clippingTargetIndex, sources))
@@ -1317,7 +1371,154 @@ ScriptAction_ApplyEffectLayers::Result ScriptAction_ApplyEffectLayers::Run()
             return left.path.back() > right.path.back();
         });
 
+    return Result::Success;
+}
+}
+
+bool ScriptAction_ApplyEffectLayers::Available()
+{
+    return LayerObject::ApplyEffectAvailable();
+}
+
+namespace
+{
+struct LayerRename
+{
+    uintptr_t result;
+    std::wstring name;
+};
+
+// Match by ordered position, so repeated names and user-authored copy suffixes
+// survive. Validate the whole subtree before issuing any rename commands.
+bool CollectRenames(LayerObject original, LayerObject result, std::vector<LayerRename>& changes)
+{
+    if (!original.CheckPtr() || !result.CheckPtr() || original.ptr == result.ptr ||
+        original.IsGroup() != result.IsGroup())
+        return false;
+    if (original.GetName() != result.GetName())
+        changes.push_back({result.ptr, std::wstring(original.GetName())});
+    if (!original.IsGroup()) return true;
+    const int count = original.GetChildLayerCount();
+    if (count != result.GetChildLayerCount()) return false;
+    for (int i = 0; i < count; ++i)
+        if (!CollectRenames(original.GetChildAt_TopToBottom(i), result.GetChildAt_TopToBottom(i), changes))
+            return false;
+    return true;
+}
+
+bool RestoreResultNames(HWND owner, uintptr_t originalPtr, uintptr_t resultPtr,
+                        const std::function<bool()>& sameDocument)
+{
+    namespace ui = ScratchCanvasUI;
+    std::vector<LayerRename> changes;
+    LayerObject original, result;
+    auto inspect = [&] {
+        changes.clear();
+        return sameDocument() && FindLayer(originalPtr, original) && FindLayer(resultPtr, result) &&
+               CollectRenames(original, result, changes);
+    };
+    if (!inspect()) { SDL_Log("Apply Effects Layer: name topology mismatch"); return false; }
+    if (changes.empty()) return true;
+
+    for (const auto& change : changes)
+    {
+        LayerObject layer;
+        if (!sameDocument() || !FindLayer(change.result, layer)) return false;
+        layer.SetSelect();
+        auto selected = [&] { return sameDocument() && LayerObject::GetCurrentLayer().ptr == change.result; };
+        // The host updates its active palette row when control returns to the
+        // message loop, especially just after a progress window is dismissed.
+        const bool ready = ui::Wait([&] { return !sameDocument() || (ui::CanEdit(owner) && selected()); }, 4000) && selected();
+        const bool dispatched = ready && ui::RenameLayer(owner, change.name, selected);
+        if (!dispatched || !ui::Wait([&] {
+                if (!selected()) return true;
+                auto current = LayerObject::GetCurrentLayer();
+                return ui::CanEdit(owner) && current.GetName() == change.name;
+            }, 4000) || !selected())
+        {
+            std::error_code ec;
+            auto temp = std::filesystem::temp_directory_path(ec);
+            if (!ec)
+            {
+                std::ofstream log(temp / "CSPMOD-layer-rename.log");
+                log << "ready=" << ready << " dispatched=" << dispatched << " selected=" << selected()
+                    << " editable=" << ui::CanEdit(owner) << " expectedUnits=" << change.name.size();
+                if (selected())
+                {
+                    auto actual = LayerObject::GetCurrentLayer().GetName();
+                    log << " actualUnits=" << actual.size() << " containsExpected="
+                        << (actual.find(change.name) != std::wstring_view::npos);
+                }
+            }
+            return false;
+        }
+    }
+    if (!inspect() || !changes.empty()) return false;
+    result.SetSelect();
+    return true;
+}
+
+// Issue one native, undoable delete only after verifying the result, its parent
+// and the exact multi-selection. Unselected clipping layers may share the parent.
+Result RemoveOriginals(uintptr_t parentPtr, uintptr_t resultPtr, const std::vector<uintptr_t>& originals)
+{
+    namespace ui = ScratchCanvasUI;
+    const auto root = LayerObject::GetCurrentRoot();
+    const auto document = LayerObject::GetUndoModel();
+    const HWND owner = reinterpret_cast<HWND>(CspData::GetNativeWindowHandle());
+    LayerObject parent;
+    std::set<uintptr_t> before;
+    if (!root.ptr || !document || originals.empty() || !FindLayer(parentPtr, parent) ||
+        !GetDirectChildPointers(parent, before) || !before.count(resultPtr))
+        return Result::RemoveUnverified;
+    std::set<uintptr_t> expected = before;
+    std::set<uintptr_t> toRemove(originals.begin(), originals.end());
+    if (toRemove.size() != originals.size() || toRemove.count(resultPtr)) return Result::RemoveUnverified;
+    for (auto ptr : originals)
+        if (!expected.erase(ptr)) return Result::RemoveUnverified;
+    auto sameDocument = [&] {
+        return LayerObject::GetCurrentRoot().ptr == root.ptr && LayerObject::GetUndoModel() == document;
+    };
+    if (!RestoreResultNames(owner, originals.front(), resultPtr, sameDocument))
+        return Result::RenameUnverified;
+    auto readChildren = [&](std::set<uintptr_t>& children) {
+        LayerObject live;
+        return sameDocument() && FindLayer(parentPtr, live) && GetDirectChildPointers(live, children);
+    };
+    auto ready = [&] {
+        std::set<uintptr_t> children, selected;
+        if (!readChildren(children) || children != before) return false;
+        for (const auto& layer : CollectSelectedLayers()) selected.insert(layer.ptr);
+        return selected == toRemove;
+    };
+    for (size_t i = 0; i < originals.size(); ++i)
+    {
+        LayerObject live;
+        if (!sameDocument() || !FindLayer(originals[i], live) || live.IsLocked()) return Result::RemoveUnverified;
+        if (i == 0) live.SetSelect(); else live.AddSelect();
+    }
+    const bool dispatched = ui::Invoke(owner, ui::Command::DeleteLayers, ready);
+    if (dispatched) ui::Wait([&] {
+        std::set<uintptr_t> children;
+        return !sameDocument() || (readChildren(children) && children == expected);
+    }, 3000);
+    std::set<uintptr_t> after;
+    LayerObject result;
+    if (!readChildren(after) || !FindLayer(resultPtr, result)) return Result::RemoveUnverified;
+    result.SetSelect();
+    RefreshHostWindow();
+    return after == expected ? Result::Success : Result::RemoveUnverified;
+}
+
+Result MergeHere(MergeSelection& selection, bool scratch, LayerObject& completed)
+{
+    auto& sources = selection.sources;
+    auto& clippingTarget = selection.target;
+    const bool targetIsGroup = clippingTarget.IsGroup();
+    const uintptr_t clippingTargetPtr = clippingTarget.ptr;
+    LayerObject sourceParent = selection.parent;
     const uintptr_t parentPtr = sourceParent.ptr;
+    forwardWork = {};
     std::set<uintptr_t> originalChildren;
     if (!GetDirectChildPointers(sourceParent, originalChildren))
         return Result::OperationFailed;
@@ -1340,7 +1541,7 @@ ScriptAction_ApplyEffectLayers::Result ScriptAction_ApplyEffectLayers::Run()
         clippingTarget.IsGroupOpen();
     bool originalsChanged = false;
     std::optional<HostUndoTransaction> undoTransaction;
-    if (AppSettings::GetApplyEffectLayersGroupUndo())
+    if (!scratch && AppSettings::GetApplyEffectLayersGroupUndo())
     {
         undoTransaction.emplace(L"\u5408\u5E76\u540E\u671F\u5C42");
         if (!undoTransaction->IsActive())
@@ -1537,12 +1738,17 @@ ScriptAction_ApplyEffectLayers::Result ScriptAction_ApplyEffectLayers::Run()
         if (targetIsGroup)
             committedResult.SetGroupOpen(targetGroupWasOpen);
         committedResult.SetSelect();
+        completed = committedResult;
 
         // Do this after the structural composite is committed.  The host's
         // structural command then retains the pre-action presentation state,
         // while the narrowly scoped recovery observer restores it only when
         // this result itself is undone.
-        if (!HideAndLockLayers(backupPtrs))
+        if (scratch || !AppSettings::GetApplyEffectLayersKeepOriginals())
+        {
+            // The scratch canvas is discarded. In-place removal follows after the progress window closes.
+        }
+        else if (!HideAndLockLayers(backupPtrs))
         {
             SDL_Log("Apply Effects Layer: could not hide and lock recovery copies");
         }
@@ -1564,6 +1770,7 @@ ScriptAction_ApplyEffectLayers::Result ScriptAction_ApplyEffectLayers::Run()
     else
     {
         SDL_Log("Apply Effects Layer: committed result could not be re-resolved");
+        return Result::OperationFailed;
     }
     RefreshHostWindow();
     progress.Complete();
@@ -1572,4 +1779,324 @@ ScriptAction_ApplyEffectLayers::Result ScriptAction_ApplyEffectLayers::Run()
         static_cast<unsigned long long>(sources.size()),
         targetIsGroup ? "preserved group" : "single layer");
     return Result::Success;
+}
+
+bool SameDocument(const CanvasTransfer &t)
+{
+    return LayerObject::GetCurrentRoot().ptr == t.root && LayerObject::GetUndoModel() == t.document;
+}
+
+bool CanvasMatches(const CanvasTransfer &t)
+{
+    uint32_t w = 0, h = 0;
+    return CspData::GetCurrentProjCanvasSize(&w, &h) && w == t.width && h == t.height;
+}
+
+bool ClipboardFromPaint()
+{
+    DWORD pid = 0;
+    const HWND clipboardOwner = GetClipboardOwner();
+    return clipboardOwner && GetWindowThreadProcessId(clipboardOwner, &pid) && pid == GetCurrentProcessId();
+}
+
+bool SelectSources(const std::vector<SourceLayer> &sources, bool original)
+{
+    std::vector<LayerObject> selected;
+    for (const auto &source : sources)
+    {
+        LayerObject layer;
+        if (!GetLayerAtPath(source.path, layer) || (original && layer.ptr != source.ptr))
+            return false;
+        selected.push_back(layer);
+    }
+    for (size_t i = 0; i < selected.size(); ++i)
+        if (i == 0)
+            selected[i].SetSelect();
+        else
+            selected[i].AddSelect();
+    return !selected.empty();
+}
+
+void CollectNames(LayerObject layer, std::vector<std::wstring> &names)
+{
+    names.emplace_back(layer.GetName());
+    if (layer.IsGroup())
+        for (int i = 0; i < layer.GetChildLayerCount(); ++i)
+            CollectNames(layer.GetChildAt_TopToBottom(i), names);
+}
+
+bool DescribeNames(const MergeSelection &selection, std::vector<std::wstring> &names)
+{
+    CollectNames(selection.target, names);
+    for (const auto &s : selection.sources)
+    {
+        LayerObject layer;
+        if (!GetLayerAtPath(s.path, layer))
+            return false;
+        CollectNames(layer, names);
+    }
+    return true;
+}
+
+bool CheckChain(const CanvasTransfer &t, bool original, MergeSelection &selection)
+{
+    if (!CanvasMatches(t) || !SelectSources(t.sources, original) ||
+        ReadMergeSelection(selection) != Result::Success)
+        return false;
+    std::vector<TransferLayer> layers;
+    std::vector<std::wstring> names;
+    if (!DescribeSelection(selection, layers) || layers != t.layers || !DescribeNames(selection, names) ||
+        names != t.names)
+        return false;
+    if (!original)
+        return true;
+    std::set<uintptr_t> siblings;
+    return selection.target.ptr == t.target && selection.parent.ptr == t.parent &&
+           GetDirectChildPointers(selection.parent, siblings) && siblings == t.siblings;
+}
+
+// The writer sets the footer last. Wait for an exclusively readable, complete
+// native file before sending the path to PAINT. No SQLite or recording edits.
+bool CompleteClip(const std::filesystem::path &file)
+{
+    HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return false;
+    struct Close
+    {
+        HANDLE file;
+        ~Close()
+        {
+            CloseHandle(file);
+        }
+    } close{h};
+    LARGE_INTEGER length{};
+    unsigned char head[16]{}, tail[16]{};
+    DWORD count = 0;
+    if (!GetFileSizeEx(h, &length) || length.QuadPart < 96 || !ReadFile(h, head, 16, &count, nullptr) ||
+        count != 16 || memcmp(head, "CSFCHUNK", 8) != 0)
+        return false;
+    uint64_t expected = 0;
+    for (int i = 8; i < 16; ++i)
+        expected = expected * 256 + head[i];
+    LARGE_INTEGER offset{};
+    offset.QuadPart = -16;
+    return expected == uint64_t(length.QuadPart) && SetFilePointerEx(h, offset, nullptr, FILE_END) &&
+           ReadFile(h, tail, 16, &count, nullptr) && count == 16 && memcmp(tail, "CHNKFoot", 8) == 0;
+}
+
+Result AutomaticMerge(MergeSelection &selection)
+{
+    namespace ui = ScratchCanvasUI;
+    const HWND owner = reinterpret_cast<HWND>(CspData::GetNativeWindowHandle());
+    CanvasTransfer t;
+    t.root = LayerObject::GetCurrentRoot().ptr;
+    t.document = LayerObject::GetUndoModel();
+    t.sources = selection.sources;
+    t.target = selection.target.ptr;
+    t.parent = selection.parent.ptr;
+    if (!t.document || !CspData::GetCurrentProjCanvasSize(&t.width, &t.height) ||
+        !DescribeSelection(selection, t.layers) || !DescribeNames(selection, t.names) ||
+        !GetDirectChildPointers(selection.parent, t.siblings))
+        return Result::Unavailable;
+
+    GUID id{};
+    if (FAILED(CoCreateGuid(&id)))
+        return Result::Unavailable;
+    wchar_t guid[40]{};
+    StringFromGUID2(id, guid, _countof(guid));
+    auto dir = std::filesystem::temp_directory_path() / (std::wstring(L"PaintMerge-") + guid);
+    if (!std::filesystem::create_directory(dir))
+        return Result::ScratchFailed;
+    const std::wstring stem = std::to_wstring(100000000ULL + id.Data1);
+    auto file = dir / (stem + L".clip");
+    struct TempCopy
+    {
+        std::filesystem::path dir, file;
+        bool mayBeOpen = false;
+        ~TempCopy()
+        {
+            if (!mayBeOpen)
+            {
+                std::error_code ec;
+                std::filesystem::remove(file, ec);
+                std::filesystem::remove(dir, ec);
+            }
+        }
+    } copy{dir, file};
+    auto original = [&] { return SameDocument(t); };
+    if (!ui::SaveCopy(owner, file, original) ||
+        !ui::Wait([&] { return !original() || (ui::CanEdit(owner) && CompleteClip(file)); }, 300000) ||
+        !original())
+        return Result::ScratchFailed;
+    if (!ui::Open(owner, file, original))
+        return Result::ScratchFailed;
+    copy.mayBeOpen = true;
+    if (!ui::Wait([&] { return !original() && ui::CanEdit(owner) && ui::ShowsDocument(owner, stem); }, 90000))
+        return Result::ScratchFailed;
+    const auto scratchRoot = LayerObject::GetCurrentRoot().ptr;
+    const auto scratchDoc = LayerObject::GetUndoModel();
+    auto scratch = [&] {
+        return scratchRoot && scratchRoot != t.root && scratchDoc && scratchDoc != t.document &&
+               LayerObject::GetCurrentRoot().ptr == scratchRoot && LayerObject::GetUndoModel() == scratchDoc;
+    };
+    if (!scratch())
+        return Result::ScratchFailed;
+    MergeSelection scratchSelection;
+    LayerObject result;
+    auto closeScratch = [&] {
+        if (!scratch() || !ui::CloseScratch(owner, stem, scratch))
+            return false;
+        const bool closed = ui::Wait([&] { return !scratch() && ui::CanEdit(owner); }, 15000);
+        if (closed && original())
+            copy.mayBeOpen = false;
+        return closed && original();
+    };
+    if (!CheckChain(t, false, scratchSelection))
+    {
+        closeScratch();
+        return Result::ScratchFailed;
+    }
+    // Select all first so Deselect is enabled even in a file without a
+    // selection. A partial selection must never crop the returned layer.
+    if (!ui::Invoke(owner, ui::Command::SelectAll, scratch) ||
+        !ui::Invoke(owner, ui::Command::Deselect, scratch) || !scratch())
+    {
+        closeScratch();
+        return Result::ScratchFailed;
+    }
+    auto merged = MergeHere(scratchSelection, true, result);
+    std::error_code traceError;
+    auto traceDir = std::filesystem::temp_directory_path(traceError);
+    std::ofstream trace;
+    if (!traceError) trace.open(traceDir / "CSPMOD-layer-transfer.log");
+    trace << "merge=" << int(merged) << " scratch=" << scratch()
+          << " owner enabled=" << IsWindowEnabled(owner) << " ready=" << ui::CanEdit(owner) << std::endl;
+    if (merged != Result::Success || !scratch())
+    {
+        closeScratch();
+        return Result::ScratchFailed;
+    }
+    if (!AppSettings::GetApplyEffectLayersKeepOriginals() &&
+        !RestoreResultNames(owner, scratchSelection.target.ptr, result.ptr, scratch))
+    {
+        closeScratch();
+        return Result::RenameUnverified;
+    }
+    const auto before = GetClipboardSequenceNumber();
+    std::vector<TransferLayer> shape;
+    const bool ready = ui::Wait([&] { return !scratch() || ui::CanEdit(owner); }, 4000);
+    const bool described = ready && scratch() && DescribeLayer(result, shape);
+    const bool copied = described && ui::Invoke(owner, ui::Command::Copy, scratch);
+    const bool changed = copied && ui::Wait([&] { return !scratch() || GetClipboardSequenceNumber() != before; }, 10000);
+    trace << "ready=" << ready << " described=" << described << " copy=" << copied
+          << " changed=" << changed << " clipboard owner=" << ClipboardFromPaint() << std::endl;
+    if (!changed || !scratch() || !ClipboardFromPaint())
+    {
+        closeScratch();
+        return Result::ScratchFailed;
+    }
+    const auto clipboard = GetClipboardSequenceNumber();
+    if (!closeScratch())
+        return Result::ReturnFailed;
+    MergeSelection live;
+    if (!original() || !CheckChain(t, true, live))
+        return Result::ReturnFailed;
+    std::vector<uintptr_t> backups{t.target};
+    std::vector<HostUndoTransaction::LayerPresentationState> states;
+    for (const auto &s : t.sources)
+        backups.push_back(s.ptr);
+    for (auto ptr : backups)
+    {
+        LayerObject l;
+        if (!FindLayer(ptr, l))
+            return Result::ReturnFailed;
+        states.push_back({ptr, l.IsVisible(), l.IsLocked()});
+    }
+    LayerObject top;
+    if (!FindLayer(t.sources.back().ptr, top))
+        return Result::ReturnFailed;
+    top.SetSelect();
+    auto pasteReady = [&] {
+        return original() && ClipboardFromPaint() && GetClipboardSequenceNumber() == clipboard &&
+               LayerObject::GetCurrentLayer().ptr == top.ptr;
+    };
+    if (!ui::Invoke(owner, ui::Command::Paste, pasteReady))
+        return Result::ReturnFailed;
+    LayerObject placed;
+    if (!ui::Wait(
+            [&] {
+                return !original() || FindCommittedResult(t.parent, t.siblings, shape.front().group, placed);
+            },
+            15000) ||
+        !original() || !placed.CheckPtr())
+        return Result::PasteUnverified;
+    std::vector<TransferLayer> returned;
+    std::set<uintptr_t> siblings;
+    if (!DescribeLayer(placed, returned) || returned != shape || !AreAdjacent(placed.ptr, top.ptr) ||
+        !FindLayer(t.parent, live.parent) || !GetDirectChildPointers(live.parent, siblings) ||
+        !siblings.erase(placed.ptr) || siblings != t.siblings)
+        return Result::PasteUnverified;
+    if (!AppSettings::GetApplyEffectLayersKeepOriginals())
+        return RemoveOriginals(t.parent, placed.ptr, backups);
+    if (!HideAndLockLayers(backups))
+    {
+        for (const auto &saved : states)
+        {
+            LayerObject l;
+            if (!FindLayer(saved.layerPtr, l))
+                continue;
+            l.SetLocked(false);
+            l.SetVisibility(saved.visible);
+            l.SetLocked(saved.locked);
+        }
+        return Result::PasteUnverified;
+    }
+    HostUndoTransaction::TrackPresentationRecovery(states, placed, live.parent);
+    placed.SetSelect();
+    RefreshHostWindow();
+    return Result::Success;
+}
+} // namespace
+
+bool ScriptAction_ApplyEffectLayers::HasTransfer()
+{
+    return busy;
+}
+
+ScriptAction_ApplyEffectLayers::Result ScriptAction_ApplyEffectLayers::Run(bool protectTimelapse)
+{
+    if (running.test_and_set())
+        return Result::Cancelled;
+    busy = true;
+    struct Guard
+    {
+        ~Guard()
+        {
+            busy = false;
+            running.clear();
+        }
+    } guard;
+    if (!Available())
+        return Result::Unavailable;
+    try
+    {
+        MergeSelection selection;
+        const auto checked = ReadMergeSelection(selection);
+        if (checked != Result::Success)
+            return checked;
+        if (protectTimelapse)
+            return AutomaticMerge(selection);
+        LayerObject result;
+        const auto merged = MergeHere(selection, false, result);
+        if (merged != Result::Success || AppSettings::GetApplyEffectLayersKeepOriginals()) return merged;
+        std::vector<uintptr_t> originals{selection.target.ptr};
+        for (const auto& source : selection.sources) originals.push_back(source.ptr);
+        return RemoveOriginals(selection.parent.ptr, result.ptr, originals);
+    }
+    catch (const std::exception &e)
+    {
+        SDL_Log("Apply Effects Layer: %s", e.what());
+        return protectTimelapse ? Result::ScratchFailed : Result::OperationFailed;
+    }
 }
